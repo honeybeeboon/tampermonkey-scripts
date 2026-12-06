@@ -168,6 +168,13 @@
       .querySelector('a[href="/i/follow_people"]')
       ?.style.setProperty("display", "none", "important");
 
+    // 記事を非表示
+    document
+      .querySelectorAll('a[href="/compose/articles"]')
+      .forEach((element) => {
+        element.style.display = "none";
+      });
+
     // おすすめを消す＋フォロー中を選ぶ（安全版）
     const tablist = document.querySelector('[role="tablist"]');
     if (tablist) {
