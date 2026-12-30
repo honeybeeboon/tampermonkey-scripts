@@ -1,11 +1,12 @@
+
 // ==UserScript==
-// @name         X タイムライン表示回数を復元
-// @name:ja      X タイムライン表示回数を復元
+// @name         X タイムライン表示回数を復元（デバッグ版）
+// @name:ja      X タイムライン表示回数を復元（デバッグ版）
 // @name:en      X (Twitter) Timeline View Counts
 // @namespace    https://github.com/
-// @version      1.0.2
+// @version      1.0.3
 // @description  Xのタイムラインで、いいねボタンの横にポストの表示回数を表示します。
-// @description:ja Xのタイムラインで、いいねボタンの横にポストの表示回数を表示します。マウスを乗せると正確な数値を確認できます。
+// @description:ja Xのタイムラインで、いいねボタンの横にポストの表示回数を表示します。
 // @author       GitHub
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -19,6 +20,49 @@
 
 (() => {
   'use strict';
+
+  // ==========================================
+  // デバッグ設定
+  // ==========================================
+
+  const DEBUG = true;
+  const LOG_PREFIX = '[X View Counter]';
+
+  function log(...args) {
+    if (DEBUG) {
+      console.log(LOG_PREFIX, ...args);
+    }
+  }
+
+  function warn(...args) {
+    if (DEBUG) {
+      console.warn(LOG_PREFIX, ...args);
+    }
+  }
+
+  // 同じポストについて同じ状態のログを繰り返さない
+  const drawStates = new WeakMap();
+
+  function drawLog(article, state, details = {}) {
+    if (!DEBUG) return;
+
+    const previous = drawStates.get(article);
+    const current = JSON.stringify({ state, details });
+
+    if (previous === current) return;
+
+    drawStates.set(article, current);
+    log('描画状態:', state, details);
+  }
+
+  log('スクリプト起動');
+  log('URL:', location.href);
+  log('UserAgent:', navigator.userAgent);
+  log('document.readyState:', document.readyState);
+
+  // ==========================================
+  // 基本設定
+  // ==========================================
 
   // 表示回数のキャッシュと処理待ちのポスト
   const cache = new Map();
@@ -53,32 +97,60 @@
     if ((typeof n === 'string' || typeof n === 'number') && /^\d+$/.test(n) && Number.isSafeInteger(+n)) return +n;
   }
 
+  // ==========================================
+  // APIデータの収集
+  // ==========================================
+
   // Xから取得したデータからポストIDと表示回数を収集
   // キャッシュにはポストIDと表示回数のみ保存
   function collect(data) {
+    log('collect() 開始');
+
     const stack = [data];
     const seen = new WeakSet();
+
     let changed = false;
+    let visited = 0;
+    let tweetIds = 0;
+    let foundCounts = 0;
+    let updatedCounts = 0;
 
     while (stack.length) {
       const t = stack.pop();
+
       if (!t || typeof t !== 'object' || seen.has(t)) continue;
+
       seen.add(t);
+      visited++;
 
       const id = idOf(t);
+
       if (typeof id === 'string' && /^\d+$/.test(id)) {
+        tweetIds++;
+
         const n = count(original(t));
 
-        if (n != null && cache.get(id) !== n) {
-          cache.delete(id);
-          cache.set(id, n);
+        if (n != null) {
+          foundCounts++;
 
-          // キャッシュの上限は3000件
-          if (cache.size > 3000) {
-            cache.delete(cache.keys().next().value);
+          if (cache.get(id) !== n) {
+            cache.delete(id);
+            cache.set(id, n);
+
+            updatedCounts++;
+
+            log('表示回数を取得:', {
+              id,
+              count: n
+            });
+
+            // キャッシュの上限は3000件
+            if (cache.size > 3000) {
+              cache.delete(cache.keys().next().value);
+            }
+
+            changed = true;
           }
-
-          changed = true;
         }
       }
 
@@ -87,25 +159,55 @@
       }
     }
 
-    if (changed) refresh();
+    log('collect() 完了:', {
+      visitedObjects: visited,
+      tweetIds,
+      foundCounts,
+      updatedCounts,
+      cacheSize: cache.size
+    });
+
+    if (changed) {
+      log('キャッシュ更新あり → refresh()');
+      refresh();
+    }
   }
 
-  // fetchによるAPIレスポンスを監視
+  // ==========================================
+  // fetchによるAPIレスポンスの監視
+  // ==========================================
+
   const fetch0 = window.fetch;
+
+  log('fetch:', typeof fetch0 === 'function' ? '利用可能' : '利用不可');
 
   window.fetch = function (...args) {
     const p = fetch0.apply(this, args);
 
     p.then(r => {
       if (r.ok && api(r.url)) {
-        return r.clone().json().then(collect);
+        log('fetch API検出:', r.url);
+
+        return r.clone().json().then(data => {
+          log('fetch JSON取得成功:', r.url);
+          collect(data);
+        }).catch(error => {
+          warn('fetch JSON解析失敗:', r.url, error);
+        });
       }
-    }).catch(() => {});
+    }).catch(error => {
+      warn('fetch監視エラー:', error);
+    });
 
     return p;
   };
 
-  // XMLHttpRequestによるAPIレスポンスを監視
+  log('fetch監視を設定しました');
+
+  // ==========================================
+  // XMLHttpRequestによるAPIレスポンスの監視
+  // ==========================================
+
   const xhr = XMLHttpRequest.prototype;
   const send = xhr.send;
   const watched = new WeakSet();
@@ -117,18 +219,30 @@
       this.addEventListener('load', () => {
         if (this.status !== 200 || !api(this.responseURL)) return;
 
+        log('XHR API検出:', this.responseURL);
+
         try {
-          collect(
-            this.responseType === 'json'
-              ? this.response
-              : JSON.parse(this.responseText)
-          );
-        } catch {}
+          const data = this.responseType === 'json'
+            ? this.response
+            : JSON.parse(this.responseText);
+
+          log('XHRデータ取得成功:', this.responseURL);
+          collect(data);
+
+        } catch (error) {
+          warn('XHR JSON解析失敗:', this.responseURL, error);
+        }
       });
     }
 
     return send.apply(this, args);
   };
+
+  log('XHR監視を設定しました');
+
+  // ==========================================
+  // DOM要素の識別
+  // ==========================================
 
   // いいねボタンの識別
   const like =
@@ -144,7 +258,10 @@
   const native =
     'a[href*="/analytics"],[data-icon="icon-bar-chart"],use[href="#icon-bar-chart"],[data-testid="viewCount"],[data-engagement-action="views"]';
 
-  // ポストに表示回数を追加
+  // ==========================================
+  // 表示回数の描画
+  // ==========================================
+
   function draw(a) {
     if (!a.isConnected || a.parentElement?.closest('article')) return;
 
@@ -153,10 +270,20 @@
       !e.closest('[data-testid="quoteTweet"],[data-quoted-tweet]');
 
     const badge = [...a.querySelectorAll(mark)].find(own);
-    const remove = () => badge?.remove();
+
+    const remove = reason => {
+      if (badge) {
+        badge.remove();
+        drawLog(a, '表示を削除', { reason });
+      } else {
+        drawLog(a, '表示なし', { reason });
+      }
+    };
 
     // ダイアログなどでは表示しない
-    if (a.closest('aside,[role="dialog"]')) return remove();
+    if (a.closest('aside,[role="dialog"]')) {
+      return remove('ダイアログ内');
+    }
 
     // いいねボタンを探す
     let slot = [...a.querySelectorAll(like)].filter(own).at(-1);
@@ -166,7 +293,7 @@
     }
 
     if (!slot || slot.parentElement === a || slot.parentElement.querySelector('time')) {
-      return remove();
+      return remove('いいねボタンの配置場所が見つからない');
     }
 
     // ポストのURLを取得
@@ -195,6 +322,8 @@
       const key = Object.keys(a).find(k => k.startsWith('__reactFiber$'));
       let f = key && a[key];
 
+      let fiberFound = false;
+
       for (let i = 0; f && i < 36; i++, f = f.return) {
         const p = f.memoizedProps;
         const t = p?.tweet ?? p?.post ?? p?.tweetResult?.result;
@@ -207,7 +336,20 @@
         id ||= idOf(src);
         n = cache.get(idOf(src)) ?? count(src);
 
-        if (n != null) break;
+        if (n != null) {
+          fiberFound = true;
+
+          log('React Fiberから表示回数を取得:', {
+            id,
+            count: n
+          });
+
+          break;
+        }
+      }
+
+      if (!key) {
+        log('React Fiberが見つかりません');
       }
 
       // aria-labelから表示回数を取得
@@ -219,13 +361,19 @@
 
       if (n == null && m) {
         n = Number(m[1].replaceAll(',', ''));
+
+        log('aria-labelから表示回数を取得:', {
+          id,
+          count: n,
+          label
+        });
       }
     }
 
     // IDまたは表示回数が取得できない場合は表示しない
     // ポスト詳細画面でも表示しない
     if (!id || n == null || status(location.pathname) === id) {
-      return remove();
+      return remove('IDまたは表示回数を取得できない');
     }
 
     // X標準の表示回数がある場合は重複表示を防ぐ
@@ -234,13 +382,14 @@
       e.getClientRects().length &&
       (!e.matches('a') || status(e.href) === id)
     )) {
-      return remove();
+      return remove('X標準の表示回数が存在する');
     }
 
     // 同じポストに同じ表示回数が既に表示されている場合は更新不要
     const tag = id + '/' + n;
 
     if (badge?.dataset.xViewNum === tag && badge.previousElementSibling === slot) {
+      drawLog(a, '表示済み', { id, count: n });
       return;
     }
 
@@ -277,16 +426,34 @@
     if (el.previousElementSibling !== slot) {
       slot.after(el);
     }
+
+    drawLog(a, '表示成功', {
+      id,
+      count: n,
+      formatted: fmt.format(n)
+    });
   }
+
+  // ==========================================
+  // 更新処理
+  // ==========================================
 
   // 更新処理をフレーム単位でまとめる
   let route = location.pathname;
 
   function queue(a) {
+    if (!pending.has(a)) {
+      log('queue(): ポストを処理待ちに追加');
+    }
+
     if (!pending.size) {
       requestAnimationFrame(() => {
         const batch = [...pending];
         pending.clear();
+
+        log('requestAnimationFrame: 描画開始', {
+          articleCount: batch.length
+        });
 
         for (const item of batch) {
           draw(item);
@@ -299,13 +466,25 @@
 
   // タイムライン全体を更新
   function refresh() {
-    document.querySelectorAll('article').forEach(queue);
+    const articles = document.querySelectorAll('article');
+
+    log('refresh(): タイムライン更新', {
+      articleCount: articles.length,
+      cacheSize: cache.size
+    });
+
+    articles.forEach(queue);
   }
 
+  // ==========================================
   // DOMの変更を監視
-  new MutationObserver(records => {
+  // ==========================================
+
+  const observer = new MutationObserver(records => {
     if (route !== location.pathname) {
       route = location.pathname;
+
+      log('ページ遷移を検出:', route);
       refresh();
     }
 
@@ -328,7 +507,9 @@
         }
       }
     }
-  }).observe(document, {
+  });
+
+  observer.observe(document, {
     subtree: true,
     childList: true,
     attributeFilter: [
@@ -341,9 +522,27 @@
     ]
   });
 
-  // ブラウザの戻る・進む操作やページ復帰時に再更新
-  addEventListener('popstate', refresh);
-  addEventListener('pageshow', refresh);
+  log('MutationObserverを開始しました');
 
+  // ==========================================
+  // ページ復帰時の更新
+  // ==========================================
+
+  addEventListener('popstate', () => {
+    log('popstateイベント');
+    refresh();
+  });
+
+  addEventListener('pageshow', () => {
+    log('pageshowイベント');
+    refresh();
+  });
+
+  // ==========================================
+  // 初期化
+  // ==========================================
+
+  log('初期化完了');
   refresh();
+
 })();
